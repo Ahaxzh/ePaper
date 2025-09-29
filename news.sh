@@ -136,12 +136,12 @@ show_download_info() {
         local MONTH="${DATE_INPUT:4:2}"
         local DAY="${DATE_INPUT:6:2}"
         log "下载日期：${YEAR}年${MONTH}月${DAY}日"
-        log "下载目录：./${PAPER_DIR}/${DATE_INPUT}/"
+        log "下载目录：./${PAPER_DIR}/${YEAR}/${MONTH}/${DAY}/"
     else
         local YEAR="${DATE_INPUT:0:4}"
         local MONTH="${DATE_INPUT:4:2}"
         log "下载月份：${YEAR}年${MONTH}月"
-        log "下载目录：./${PAPER_DIR}/${DATE_INPUT}*/"
+        log "下载目录：./${PAPER_DIR}/${YEAR}/${MONTH}/"
     fi
     log "并发数量：${MAX_CONCURRENCY}"
     title "======================================"
@@ -263,7 +263,7 @@ process_single_day() {
     title "=================================================="
 
     local PAGE_SRC="https://epaper.xmrb.com/${PAPER_CODE}/pc/col/${YEAR}${MONTH}/${DAY}/node_A01.html"
-    local DOWNLOAD_DIR="./${PAPER_DIR}/${date_to_process}"
+    local DOWNLOAD_DIR="./${PAPER_DIR}/${YEAR}/${MONTH}/${DAY}"
     mkdir -p "${DOWNLOAD_DIR}"
 
     local TMP_DIR
