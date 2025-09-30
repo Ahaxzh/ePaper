@@ -1,6 +1,10 @@
 # Downloaded newspaper directories
 xiamen_daily/
 xiamen_evening/
+*.pdf
 
 # macOS
 .DS_Store
+
+# Other
+html/

@@ -13,6 +13,7 @@ set -euo pipefail
 : "${MAX_CONCURRENCY:=4}"      # 最大并发下载数
 : "${CONNECT_TIMEOUT:=20}"     # 连接超时时间 (秒)
 : "${MAX_TIME:=300}"           # 单个文件最大下载时间 (秒)
+: "${MAX_RETRIES:=3}"          # 下载失败后的最大重试次数
 : "${DOWNLOAD_ROOT:=downloads}" # 下载文件根目录
 
 # 用户代理
@@ -39,7 +40,7 @@ show_welcome() {
     echo
     title "======================================"
     title "        厦门报纸电子版下载器"
-    title "        支持厦门日报和厦门晚报"
+    title "     支持厦门日报、厦门晚报、海西晨报"
     title "======================================"
     echo
 }
@@ -51,8 +52,9 @@ get_paper_choice() {
         echo
         menu "  1. 厦门日报"
         menu "  2. 厦门晚报"
+        menu "  3. 海西晨报"
         echo
-        printf '%b请输入选项 (1-2): %b' "${C_CYAN}" "${C_RESET}"
+        printf '%b请输入选项 (1-3): %b' "${C_CYAN}" "${C_RESET}"
         read -r choice
 
         case "${choice}" in
@@ -70,8 +72,15 @@ get_paper_choice() {
                 ok "已选择：${PAPER_NAME}"
                 break
                 ;;
+            3)
+                PAPER_CODE="hxcb"
+                PAPER_NAME="海西晨报"
+                PAPER_DIR="haixi_morning"
+                ok "已选择：${PAPER_NAME}"
+                break
+                ;;
             *)
-                err "无效选择，请输入 1 或 2"
+                err "无效选择，请输入 1, 2 或 3"
                 echo
                 ;;
         esac
@@ -131,15 +140,13 @@ show_download_info() {
     title "           下载信息摘要"
     title "======================================"
     log "报纸类型：${PAPER_NAME}"
+    local YEAR="${DATE_INPUT:0:4}"
+    local MONTH="${DATE_INPUT:4:2}"
     if [[ "${DOWNLOAD_MODE}" == "daily" ]]; then
-        local YEAR="${DATE_INPUT:0:4}"
-        local MONTH="${DATE_INPUT:4:2}"
         local DAY="${DATE_INPUT:6:2}"
         log "下载日期：${YEAR}年${MONTH}月${DAY}日"
         log "下载目录：./${PAPER_DIR}/${YEAR}/${MONTH}/${DAY}/"
     else
-        local YEAR="${DATE_INPUT:0:4}"
-        local MONTH="${DATE_INPUT:4:2}"
         log "下载月份：${YEAR}年${MONTH}月"
         log "下载目录：./${PAPER_DIR}/${YEAR}/${MONTH}/"
     fi
@@ -211,8 +218,41 @@ sanitize_filename() {
     printf '%s' "$1" | sed 's#[/\\<>|*?"'"'"'[:cntrl:]]#_#g' | sed 's/^[[:space:].]\+//; s/[[:space:].]\+$//'
 }
 
-# --- 单文件下载函数 ---
-download_one() {
+# --- 通用文件下载器 (带重试功能) ---
+download_file_with_retry() {
+    local pdf_url="$1"
+    local output_path="$2"
+    local title="$3"
+    local retries=0
+
+    while (( retries < MAX_RETRIES )); do
+        log "下载：${title} (尝试 $((retries + 1))/${MAX_RETRIES})"
+        
+        if curl -sSL --connect-timeout "${CONNECT_TIMEOUT}" --max-time "${MAX_TIME}" -A "${UA}" -o "${output_path}" "${pdf_url}"; then
+            if file "${output_path}" | grep -q "PDF"; then
+                ok "完成：${title}"
+                return 0 # 成功
+            else
+                warn "下载的文件非 PDF，将重试：${title}"
+                rm -f "${output_path}" || true
+            fi
+        fi
+        
+        retries=$((retries + 1))
+        if (( retries < MAX_RETRIES )); then
+            warn "下载失败，将在 10 秒后重试..."
+            sleep 10
+        fi
+    done
+
+    err "下载失败，已达最大重试次数：${title}"
+    rm -f "${output_path}" || true
+    return 1 # 失败
+}
+
+
+# --- 单文件下载函数 (厦门日报/晚报) ---
+download_one_xmrb() {
     local li="$1"
     local date="$2"
     local download_dir="$3"
@@ -236,19 +276,36 @@ download_one() {
         return 0
     fi
 
-    log "下载：${title}"
-    if curl -sSL --connect-timeout "${CONNECT_TIMEOUT}" --max-time "${MAX_TIME}" -A "${UA}" -o "${download_dir}/${safe_name}.pdf" "${pdf_url}"; then
-        if file "${download_dir}/${safe_name}.pdf" | grep -q "PDF"; then
-            ok "完成：${safe_name}.pdf"
-        else
-            warn "非 PDF，删除：${safe_name}.pdf"
-            rm -f "${download_dir}/${safe_name}.pdf" || true
-        fi
-    else
-        err "下载失败：${title}"
-        rm -f "${download_dir}/${safe_name}.pdf" || true
-    fi
+    download_file_with_retry "${pdf_url}" "${download_dir}/${safe_name}.pdf" "${title}"
 }
+
+# --- 单文件下载函数 (海西晨报) ---
+download_one_hxcb() {
+    local tr_item="$1"
+    local date="$2"
+    local download_dir="$3"
+
+    local title_raw title pdf_href pdf_url safe_name
+    
+    title_raw=$(echo "${tr_item}" | sed -n 's/.*<a id=pageLink[^>]*>\([^<]*\)<\/a>.*/\1/p' | sed 's/&nbsp;//g')
+    title=$(sanitize_filename "${title_raw}")
+    [[ -n "${title}" ]] || return 0
+
+    pdf_href=$(echo "${tr_item}" | sed -n 's/.*<a href=\([^>]*\)><img.*/\1/p' | tr -d '"')
+    [[ -n "${pdf_href}" ]] || return 0
+    
+    pdf_url="https://dzb.sunnews.cn/$(echo ${pdf_href} | sed 's#^../../../##')"
+    
+    safe_name="$(sanitize_filename "${date}-${title}")"
+
+    if [[ -f "${download_dir}/${safe_name}.pdf" ]]; then
+        warn "文件已存在，跳过：${safe_name}.pdf"
+        return 0
+    fi
+
+    download_file_with_retry "${pdf_url}" "${download_dir}/${safe_name}.pdf" "${title}"
+}
+
 
 # --- 单日下载主函数 ---
 process_single_day() {
@@ -262,51 +319,85 @@ process_single_day() {
     title "  处理日期: ${YEAR}-${MONTH}-${DAY}"
     title "=================================================="
 
-    local PAGE_SRC="https://epaper.xmrb.com/${PAPER_CODE}/pc/col/${YEAR}${MONTH}/${DAY}/node_A01.html"
+    if [[ "${PAPER_CODE}" == "hxcb" ]]; then
+        local day_of_week
+        day_of_week=$(date -j -f "%Y%m%d" "${date_to_process}" "+%u" 2>/dev/null || date -d "${date_to_process}" "+%u" 2>/dev/null)
+        if [[ "${day_of_week}" -ge 6 ]]; then
+            warn "海西晨报周六、周日休刊，跳过 ${date_to_process}"
+            return 0
+        fi
+    fi
+
+    local PAGE_SRC=""
     local DOWNLOAD_DIR="./${PAPER_DIR}/${YEAR}/${MONTH}/${DAY}"
     mkdir -p "${DOWNLOAD_DIR}"
 
+    if [[ "${PAPER_CODE}" == "xmrb" ]] || [[ "${PAPER_CODE}" == "xmwb" ]]; then
+        PAGE_SRC="https://epaper.xmrb.com/${PAPER_CODE}/pc/col/${YEAR}${MONTH}/${DAY}/node_A01.html"
+    elif [[ "${PAPER_CODE}" == "hxcb" ]]; then
+        PAGE_SRC="https://dzb.sunnews.cn/html/${YEAR}-${MONTH}/${DAY}/node_2.htm"
+    fi
+
     local TMP_DIR
-    TMP_DIR="$(mktemp -d -t xmrb.XXXXXX)"
+    TMP_DIR="$(mktemp -d -t newspaper.XXXXXX)"
     trap 'rm -rf "${TMP_DIR}" 2>/dev/null; trap - RETURN' RETURN
 
-    local BASE_URL
-    BASE_URL="$(resolve_base_url "${PAGE_SRC}")"
-
     local HTML_PAGE="${TMP_DIR}/page.html"
+    local HTTP_STATUS
     log "获取页面：${PAGE_SRC}"
-    if ! curl -sSL --connect-timeout "${CONNECT_TIMEOUT}" --max-time "${MAX_TIME}" -A "${UA}" -o "${HTML_PAGE}" "${PAGE_SRC}"; then
-        err "页面下载失败: ${PAGE_SRC}"
+    
+    # 同时获取HTTP状态码
+    HTTP_STATUS=$(curl -sSL --connect-timeout "${CONNECT_TIMEOUT}" --max-time "${MAX_TIME}" -A "${UA}" -o "${HTML_PAGE}" -w "%{http_code}" "${PAGE_SRC}")
+
+    if [[ "${HTTP_STATUS}" -eq 404 ]]; then
+        warn "页面不存在 (404)，${PAPER_NAME} 在 ${date_to_process} 可能休刊，已跳过。"
+        return 0
+    fi
+
+    if ! [[ "${HTTP_STATUS}" =~ ^2 ]]; then
+        err "页面下载失败: ${PAGE_SRC} (HTTP Status: ${HTTP_STATUS})"
         return 1
     fi
+    
     [[ -s "${HTML_PAGE}" ]] || { err "页面为空: ${PAGE_SRC}"; return 1; }
 
-    local LAYOUT_HTML="${TMP_DIR}/layout.html"
-    awk 'BEGIN{flag=0}
-/<ul[^>]*id="layoutlist"[^>]*>/ {flag=1}
-flag==1 {print}
-/<\/ul>/ && flag==1 {exit}' "${HTML_PAGE}" > "${LAYOUT_HTML}"
+    local ITEMS_FILE="${TMP_DIR}/items.txt"
 
-    [[ -s "${LAYOUT_HTML}" ]] || { err "未找到版面目录 #layoutlist"; return 1; }
+    if [[ "${PAPER_CODE}" == "xmrb" ]] || [[ "${PAPER_CODE}" == "xmwb" ]]; then
+        local LAYOUT_HTML="${TMP_DIR}/layout.html"
+        awk 'BEGIN{flag=0} /<ul[^>]*id="layoutlist"[^>]*>/ {flag=1} flag==1 {print} /<\/ul>/ && flag==1 {exit}' "${HTML_PAGE}" > "${LAYOUT_HTML}"
+        [[ -s "${LAYOUT_HTML}" ]] || { err "未找到版面目录 #layoutlist"; return 1; }
+        
+        printf '%s' "$(tr '\n' ' ' < "${LAYOUT_HTML}")" | awk -v RS='</[Ll][Ii]>' '/<[Ll][Ii]/{print $0 "</li>"}' > "${ITEMS_FILE}"
 
-    local LIS_FILE="${TMP_DIR}/layout.lis"
-    printf '%s' "$(tr '\n' ' ' < "${LAYOUT_HTML}")" \
-    | awk -v RS='</[Ll][Ii]>' '/<[Ll][Ii]/{print $0 "</li>"}' \
-    > "${LIS_FILE}"
-    [[ -s "${LIS_FILE}" ]] || { err "未解析出任何 li 块"; return 1; }
+    elif [[ "${PAPER_CODE}" == "hxcb" ]]; then
+        local LAYOUT_HTML="${TMP_DIR}/layout.html"
+        sed -n '/<h2>版面导航<\/h2>/,/<\/table>/p' "${HTML_PAGE}" > "${LAYOUT_HTML}"
+        [[ -s "${LAYOUT_HTML}" ]] || { err "未找到版面目录 <h2>版面导航</h2>"; return 1; }
+
+        tr '\n' ' ' < "${LAYOUT_HTML}" | sed -e 's/<\/tr>/\n/g' | grep '<tr height="25">' > "${ITEMS_FILE}"
+    fi
+
+    [[ -s "${ITEMS_FILE}" ]] || { err "未解析出任何有效版面条目"; return 1; }
 
     log "开始下载 ${PAPER_NAME} 日期 ${date_to_process}（并发 ${MAX_CONCURRENCY}）…"
 
     local pids=()
-    while IFS= read -r li; do
-        download_one "${li}" "${date_to_process}" "${DOWNLOAD_DIR}" "${BASE_URL}" &
+    while IFS= read -r item; do
+        if [[ "${PAPER_CODE}" == "xmrb" ]] || [[ "${PAPER_CODE}" == "xmwb" ]]; then
+            local BASE_URL
+            BASE_URL="$(resolve_base_url "${PAGE_SRC}")"
+            download_one_xmrb "${item}" "${date_to_process}" "${DOWNLOAD_DIR}" "${BASE_URL}" &
+        elif [[ "${PAPER_CODE}" == "hxcb" ]]; then
+            download_one_hxcb "${item}" "${date_to_process}" "${DOWNLOAD_DIR}" &
+        fi
         pids+=( "$!" )
 
         if (( ${#pids[@]} >= MAX_CONCURRENCY )); then
             wait "${pids[0]}" || true
             pids=( "${pids[@]:1}" )
         fi
-    done < "${LIS_FILE}"
+    done < "${ITEMS_FILE}"
 
     for pid in "${pids[@]}"; do
         wait "${pid}" || true
@@ -344,7 +435,6 @@ main() {
     fi
 
     if [[ $# -eq 0 ]]; then
-        # 交互模式
         show_welcome
         get_paper_choice
         get_download_date
@@ -362,7 +452,6 @@ main() {
             for day_num in $(seq -w 1 31); do
                 local current_date="${year}${month}${day_num}"
                 
-                # 检查日期是否属于当前月份 (兼容 macOS 和 Linux)
                 local current_month
                 current_month=$(date -j -f "%Y%m%d" "${current_date}" "+%m" 2>/dev/null || date -d "${current_date}" "+%m" 2>/dev/null)
                 
@@ -377,7 +466,6 @@ main() {
             ok "整月下载任务完成。"
         fi
     else
-        # 命令行模式
         local PAGE_SRC="${1:-}"
         local DATE="${DATE:-$(date +%Y%m%d)}"
 
